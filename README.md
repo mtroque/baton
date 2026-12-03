@@ -76,13 +76,27 @@ against what is actually on disk, not documentation.
 
 ## Install
 
-Standalone flake. From `~/nixos`:
+Standalone flake. In your own flake's inputs:
 
 ```nix
-inputs.baton.url = "path:/home/mtroque/baton";
-# then, in home/packages.nix
-home.packages = [ inputs.baton.packages.${pkgs.system}.default ];
+inputs.baton = {
+  url = "github:mtroque/baton";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
 ```
+
+then, wherever packages are declared:
+
+```nix
+home.packages = [ inputs.baton.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+```
+
+Working on baton itself, point the input at the checkout instead. Prefer
+`git+file:///path/to/baton` over `path:`: a `path:` input copies the entire
+tree into the store on every evaluation, and `target/` is a few hundred
+megabytes. The tradeoff is that `git+file:` sees only committed work.
+
+Without Nix, `cargo install --path .` works too; `git` must be on `PATH`.
 
 Then once, to register the `/baton` skill and the hooks:
 
