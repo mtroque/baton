@@ -13,5 +13,3 @@ path = "src/main.rs"
 baton-core = { path = "../baton-core" }
 anyhow.workspace = true
 clap.workspace = true
-serde_json.workspace = true
-chrono.workspace = true

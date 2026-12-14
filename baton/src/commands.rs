@@ -1,14 +1,14 @@
-//! Subcommand implementations. Thin: everything reusable lives in
-//! `baton-core` so a future `baton mcp` exposes the same behaviour.
+//! Subcommand implementations. Thin shell over `baton-core::ops`.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use baton_core::agent::Agent;
-use baton_core::handoff::{Handoff, PackMode};
-use baton_core::{extract, git, handoff, install, paths};
+use baton_core::handoff::PackMode;
+use baton_core::ops::{self, PackOptions};
+use baton_core::{extract, install, mcp};
 
 use crate::cli::{Cli, Command as Cmd, PackArgs};
 
@@ -25,120 +25,109 @@ pub fn run(cli: Cli) -> Result<()> {
             agent,
             note,
             no_pack,
+            force_pack,
             dry_run,
-        } => handoff_to(&cwd, agent, note.join(" "), no_pack, dry_run),
-        Cmd::Show { path } => show(&cwd, path),
+        } => handoff_to(&cwd, agent, note.join(" "), no_pack, force_pack, dry_run),
+        Cmd::Show { path, archive } => show(&cwd, path, archive.as_deref()),
         Cmd::Edit => edit(&cwd),
         Cmd::Log { limit } => log(&cwd, limit),
-        Cmd::Install { threshold } => do_install(threshold),
+        Cmd::Install => do_install(),
+        Cmd::Uninstall => do_uninstall(),
         Cmd::Watch {
             threshold,
             interval,
         } => watch(&cwd, threshold, interval),
         Cmd::Remind { harness } => remind(&cwd, harness),
-    }
-}
-
-/// Repo root if we are in one, else the directory itself. Not being in a git
-/// repo is a supported state: there is still a conversation to summarize.
-fn context_root(cwd: &Path) -> (PathBuf, bool) {
-    match git::repo_root(cwd) {
-        Some(root) => (root, true),
-        None => (cwd.to_path_buf(), false),
+        Cmd::Mcp => {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            mcp::serve(&cwd, stdin.lock(), stdout.lock())
+        }
     }
 }
 
 fn pack(cwd: &Path, args: PackArgs) -> Result<PathBuf> {
-    let (root, in_repo) = context_root(cwd);
-    let state = if in_repo {
-        git::collect(&root).ok()
-    } else {
-        None
+    let narrative = match &args.from_agent {
+        Some(src) => Some(read_input(src)?),
+        None => None,
     };
-    let session = extract::detect(cwd).unwrap_or(None);
+    let outcome = ops::pack(
+        cwd,
+        PackOptions {
+            narrative,
+            llm: args.llm,
+            turns: args.turns,
+            with_diff: args.with_diff,
+            title: args.title,
+            note: args.note,
+            to: args.to,
+            dry_run: args.stdout,
+        },
+    )?;
 
-    let mut brief = Handoff::from_session(session.as_ref(), state, args.turns);
-    brief.mode = Some(PackMode::Cold);
-    brief.to = args.to;
-
-    if let Some(src) = &args.from_agent {
-        let text = read_input(src)?;
-        if text.trim().is_empty() {
-            bail!("--from-agent input was empty; nothing to merge");
-        }
-        brief.merge_narrative(Handoff::parse_markdown(&text));
-        brief.mode = Some(PackMode::InSession);
-    } else if let Some(which) = &args.llm {
-        // Cold path, borrowing an agent's auth rather than an API key.
-        let agent = resolve_llm_agent(which, session.as_ref().map(|s| s.agent))?;
-        match summarize_with(agent, &brief) {
-            Ok(narrative) => {
-                brief.merge_narrative(Handoff::parse_markdown(&narrative));
-                brief.mode = Some(PackMode::ColdLlm);
-            }
-            // A failed summarizer must not lose the deterministic brief --
-            // that is the half that is always available.
-            Err(err) => eprintln!("baton: --llm failed ({err:#}); kept the deterministic brief"),
-        }
+    if let Some(err) = &outcome.llm_error {
+        eprintln!("baton: --llm failed ({err}); kept the deterministic brief");
     }
-
-    if let Some(title) = args.title {
-        brief.title = title;
+    if outcome.excluded_added {
+        eprintln!("baton: added /.baton/ to .git/info/exclude");
     }
-    if brief.title.is_empty() {
-        brief.title = root
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "working session".into());
+    if let Some(err) = &outcome.exclude_error {
+        eprintln!("baton: could not update .git/info/exclude: {err}");
     }
-    if let Some(note) = args.note {
-        brief.note = Some(note);
-    }
-    if let Some(limit) = args.with_diff {
-        if in_repo {
-            if let Ok(text) = git::diff(&root) {
-                let mut lines: Vec<&str> = text.lines().collect();
-                let total = lines.len();
-                lines.truncate(limit);
-                let mut body = lines.join("\n");
-                if total > limit {
-                    body.push_str(&format!("\n... {} more lines", total - limit));
-                }
-                brief.diff = Some(body);
-            }
-        }
+    if args.explain {
+        eprintln!(
+            "baton: root={} (git={}) mode={} session={}",
+            outcome.root.display(),
+            outcome.in_repo,
+            outcome.handoff.mode.unwrap_or(PackMode::Cold).label(),
+            outcome.session_source.as_deref().unwrap_or("(none)")
+        );
     }
 
     if args.stdout {
-        print!("{}", brief.render());
+        print!("{}", outcome.rendered);
         return Ok(PathBuf::new());
     }
 
-    if in_repo {
-        match git::ensure_excluded(&root) {
-            Ok(true) => eprintln!("baton: added /.baton/ to .git/info/exclude"),
-            Ok(false) => {}
-            Err(err) => eprintln!("baton: could not update .git/info/exclude: {err:#}"),
-        }
-    }
-    let written = brief.write(&root, in_repo)?;
+    let artifact = outcome.artifact.unwrap_or_default();
     eprintln!(
         "baton: wrote {} ({}){}",
-        written.artifact.display(),
-        brief.mode.unwrap_or(PackMode::Cold).label(),
-        match &session {
-            Some(s) => format!(" from {} session {}", s.agent, short(&s.id)),
-            None => " with no session log found".into(),
+        artifact.display(),
+        outcome.handoff.mode.unwrap_or(PackMode::Cold).label(),
+        match (&outcome.session_agent, &outcome.session_id) {
+            (Some(agent), Some(id)) => format!(" from {agent} session {}", short(id)),
+            _ => " with no session log found".into(),
         }
     );
-    Ok(written.artifact)
+    Ok(artifact)
 }
 
-fn handoff_to(cwd: &Path, agent: Agent, note: String, no_pack: bool, dry_run: bool) -> Result<()> {
-    let (root, in_repo) = context_root(cwd);
-    let artifact = artifact_path(&root, in_repo)?;
+fn handoff_to(
+    cwd: &Path,
+    agent: Agent,
+    note: String,
+    no_pack: bool,
+    force_pack: bool,
+    dry_run: bool,
+) -> Result<()> {
+    let (root, in_repo) = ops::context_root(cwd);
+    let artifact = ops::artifact_path(&root, in_repo)?;
 
-    if !no_pack || !artifact.exists() {
+    let should_pack = if force_pack || !artifact.exists() {
+        true
+    } else if no_pack {
+        false
+    } else if ops::brief_is_fresh(&artifact) {
+        eprintln!(
+            "baton: reusing fresh brief at {} (pass --force-pack to overwrite)",
+            artifact.display()
+        );
+        false
+    } else {
+        true
+    };
+
+    if should_pack {
         pack(
             cwd,
             PackArgs {
@@ -150,6 +139,7 @@ fn handoff_to(cwd: &Path, agent: Agent, note: String, no_pack: bool, dry_run: bo
                 note: None,
                 to: Some(agent),
                 stdout: false,
+                explain: false,
             },
         )?;
     }
@@ -182,7 +172,7 @@ fn handoff_to(cwd: &Path, agent: Agent, note: String, no_pack: bool, dry_run: bo
         return Ok(());
     }
 
-    if which(agent.program()).is_none() {
+    if ops::which(agent.program()).is_none() {
         bail!(
             "`{}` is not on PATH, so there is nothing to hand off to",
             agent.program()
@@ -208,26 +198,25 @@ fn exec_replacing(program: &str, argv: &[std::ffi::OsString], cwd: &Path) -> Res
     }
 }
 
-fn show(cwd: &Path, path_only: bool) -> Result<()> {
-    let (root, in_repo) = context_root(cwd);
-    let artifact = artifact_path(&root, in_repo)?;
-    if path_only {
+fn show(cwd: &Path, path_only: bool, archive: Option<&str>) -> Result<()> {
+    if path_only && archive.is_none() {
+        let (root, in_repo) = ops::context_root(cwd);
+        let artifact = ops::artifact_path(&root, in_repo)?;
         println!("{}", artifact.display());
         return Ok(());
     }
-    let body = std::fs::read_to_string(&artifact).with_context(|| {
-        format!(
-            "no brief at {} -- run `baton pack` first",
-            artifact.display()
-        )
-    })?;
-    print!("{body}");
+    let (path, body) = ops::read_brief(cwd, archive)?;
+    if path_only {
+        println!("{}", path.display());
+    } else {
+        print!("{body}");
+    }
     Ok(())
 }
 
 fn edit(cwd: &Path) -> Result<()> {
-    let (root, in_repo) = context_root(cwd);
-    let artifact = artifact_path(&root, in_repo)?;
+    let (root, in_repo) = ops::context_root(cwd);
+    let artifact = ops::artifact_path(&root, in_repo)?;
     if !artifact.exists() {
         pack(
             cwd,
@@ -240,6 +229,7 @@ fn edit(cwd: &Path) -> Result<()> {
                 note: None,
                 to: None,
                 stdout: false,
+                explain: false,
             },
         )?;
     }
@@ -261,31 +251,15 @@ fn edit(cwd: &Path) -> Result<()> {
 }
 
 fn log(cwd: &Path, limit: usize) -> Result<()> {
-    let (root, _) = context_root(cwd);
-    let dir = paths::state_dir(&root)?;
-    let mut entries: Vec<_> = std::fs::read_dir(&dir)
-        .with_context(|| format!("no handoff history at {}", dir.display()))?
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("handoff-"))
-        .collect();
-    entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
-    for entry in entries.into_iter().take(limit) {
-        let path = entry.path();
-        let title = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| {
-                t.lines()
-                    .next()
-                    .map(|l| l.trim_start_matches("# ").to_string())
-            })
-            .unwrap_or_default();
-        println!("{}  {}", entry.file_name().to_string_lossy(), title);
+    let entries = ops::list_log(cwd, limit)?;
+    for (i, entry) in entries.iter().enumerate() {
+        println!("{:>2}  {}  {}", i + 1, entry.filename, entry.title);
     }
     Ok(())
 }
 
-fn do_install(threshold: u8) -> Result<()> {
-    for done in install::install_all(threshold)? {
+fn do_install() -> Result<()> {
+    for done in install::install_all()? {
         println!(
             "{:<20} {} {}",
             done.target,
@@ -311,30 +285,40 @@ fn do_install(threshold: u8) -> Result<()> {
     Ok(())
 }
 
+fn do_uninstall() -> Result<()> {
+    for done in install::uninstall_all()? {
+        println!(
+            "{:<20} {} {}",
+            done.target,
+            if done.changed { "removed" } else { "absent" },
+            done.path.display()
+        );
+    }
+    Ok(())
+}
+
 fn watch(cwd: &Path, threshold: u8, interval: Option<u64>) -> Result<()> {
-    let threshold = f64::from(threshold.min(100)) / 100.0;
     loop {
-        match extract::detect(cwd)? {
-            Some(session) => match session.usage {
-                Some(usage) => {
-                    let over = usage.over(threshold);
-                    println!(
-                        "{} {} {}",
-                        session.agent,
-                        usage.describe(),
-                        if over { "-- pack now (`/baton`)" } else { "" }
-                    );
-                    // Quota is deliberately absent: see baton_core::usage.
-                    if over && interval.is_some() {
-                        println!("baton: context is nearly spent; run /baton in that session");
+        let status = ops::watch_once(cwd, threshold)?;
+        match (status.agent, status.usage) {
+            (Some(agent), Some(usage)) => {
+                println!(
+                    "{} {} {}",
+                    agent,
+                    usage.describe(),
+                    if status.over_threshold {
+                        "-- pack now (`/baton`)"
+                    } else {
+                        ""
                     }
+                );
+                // Quota is deliberately absent: see baton_core::usage.
+                if status.over_threshold && interval.is_some() {
+                    println!("baton: context is nearly spent; run /baton in that session");
                 }
-                None => println!(
-                    "{}: no token accounting in this session's log",
-                    session.agent
-                ),
-            },
-            None => println!("no session found for {}", cwd.display()),
+            }
+            (Some(agent), None) => println!("{agent}: no token accounting in this session's log"),
+            (None, _) => println!("no session found for {}", cwd.display()),
         }
         match interval {
             Some(secs) => std::thread::sleep(std::time::Duration::from_secs(secs.max(5))),
@@ -365,14 +349,6 @@ fn remind(cwd: &Path, harness: Option<Agent>) -> Result<()> {
     Ok(())
 }
 
-fn artifact_path(root: &Path, in_repo: bool) -> Result<PathBuf> {
-    Ok(if in_repo {
-        root.join(paths::ARTIFACT_DIR).join(paths::ARTIFACT_NAME)
-    } else {
-        paths::state_dir(root)?.join(paths::ARTIFACT_NAME)
-    })
-}
-
 fn read_input(src: &Path) -> Result<String> {
     if src.as_os_str() == "-" {
         let mut buf = String::new();
@@ -382,64 +358,6 @@ fn read_input(src: &Path) -> Result<String> {
     std::fs::read_to_string(src).with_context(|| format!("reading {}", src.display()))
 }
 
-fn resolve_llm_agent(which: &str, from: Option<Agent>) -> Result<Agent> {
-    if which != "auto" {
-        return which.parse::<Agent>().map_err(anyhow::Error::msg);
-    }
-    // Prefer the harness that produced the session, then anything installed.
-    if let Some(a) = from.filter(|a| which_installed(*a)) {
-        return Ok(a);
-    }
-    Agent::ALL
-        .into_iter()
-        .find(|a| which_installed(*a))
-        .context("no agent CLI found on PATH to summarize with")
-}
-
-fn which_installed(agent: Agent) -> bool {
-    which(agent.program()).is_some()
-}
-
-fn which(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
-}
-
-/// Ask an already-authenticated agent CLI to turn the deterministic brief
-/// into narrative sections. No API key: it reuses that CLI's own login.
-fn summarize_with(agent: Agent, brief: &Handoff) -> Result<String> {
-    let prompt = format!(
-        "Below is a mechanically extracted record of a coding session. Rewrite \
-         it as a handoff brief for another coding agent, using exactly these \
-         markdown headings and omitting any you cannot fill honestly: \
-         `## Goal`, `## Decisions`, `## Failed attempts (don't repeat)`, \
-         `## Next steps`, `## Verify`, `## Open questions`. Do not invent \
-         facts, do not restate the diff, and output only the markdown.\n\n\
-         ---\n{}",
-        brief.render()
-    );
-    let out = Command::new(agent.program())
-        .args(agent.print_argv(&prompt))
-        .output()
-        .with_context(|| format!("running {}", agent.program()))?;
-    if !out.status.success() {
-        bail!(
-            "{} exited with {}: {}",
-            agent.program(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
-}
-
 fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
-
-/// Keep the module's dependency on handoff explicit for readers; the re-export
-/// is what `baton mcp` will call.
-#[allow(unused_imports)]
-use handoff as _handoff;

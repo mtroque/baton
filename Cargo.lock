@@ -79,9 +79,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "baton-core",
- "chrono",
  "clap",
- "serde_json",
 ]
 
 [[package]]

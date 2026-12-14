@@ -1,5 +1,5 @@
-//! Command-line surface. Kept separate from the implementations so that a
-//! `baton mcp` server can call into `commands` without reparsing argv.
+//! Command-line surface. Kept thin over `baton-core::ops` so the CLI and
+//! `baton mcp` share one implementation.
 
 use std::path::PathBuf;
 
@@ -37,18 +37,24 @@ pub enum Command {
         /// Extra instruction passed to the target agent verbatim.
         note: Vec<String>,
         /// Reuse the existing brief even if it is stale.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "force_pack")]
         no_pack: bool,
+        /// Always re-pack before launching, even if a fresh brief exists.
+        #[arg(long)]
+        force_pack: bool,
         /// Print the command instead of running it.
         #[arg(long)]
         dry_run: bool,
     },
 
-    /// Print the current brief.
+    /// Print the current brief (or an archived one from `baton log`).
     Show {
         /// Print the artifact's path instead of its contents.
         #[arg(long)]
         path: bool,
+        /// Read an archived brief by 1-based index (from `baton log`) or filename prefix.
+        #[arg(long, value_name = "INDEX_OR_NAME")]
+        archive: Option<String>,
     },
 
     /// Open the brief in $EDITOR.
@@ -61,11 +67,10 @@ pub enum Command {
     },
 
     /// Register the /baton command and PreCompact hooks in each harness.
-    Install {
-        /// Context-use fraction that `baton watch` warns at.
-        #[arg(long, default_value_t = 90)]
-        threshold: u8,
-    },
+    Install,
+
+    /// Remove the /baton skills and PreCompact hooks installed by baton.
+    Uninstall,
 
     /// Report context pressure for the active session in this directory.
     Watch {
@@ -82,6 +87,9 @@ pub enum Command {
         #[arg(long)]
         harness: Option<Agent>,
     },
+
+    /// Run an MCP (Model Context Protocol) stdio server over JSON-RPC 2.0.
+    Mcp,
 }
 
 #[derive(Args, Debug)]
@@ -120,4 +128,8 @@ pub struct PackArgs {
     /// Print the brief instead of writing it.
     #[arg(long)]
     pub stdout: bool,
+
+    /// Print the git root, session log path, and pack mode used.
+    #[arg(long)]
+    pub explain: bool,
 }
