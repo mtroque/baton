@@ -9,7 +9,8 @@ formats; read it first.
 - **No cargo on PATH.** There is deliberately no Rust toolchain in the user's
   home-manager packages. Use `nix develop -c cargo <...>` for everything.
 - **Keep logic in `baton-core`.** The binary parses argv and prints; anything
-  reusable belongs in the library so `baton mcp` can call it later.
+  reusable belongs in `baton-core::ops` so the CLI and `baton mcp` share one
+  implementation.
 - **Never let the agent narrative supply facts.** `Handoff::merge_narrative`
   takes only the judgment sections. Branch, diff stat and file lists always
   come from `git`, because that is the half an agent gets wrong.
@@ -23,6 +24,9 @@ formats; read it first.
 - **Say what is not knowable.** Quota/rate-limit usage is not on disk. Do not
   add a feature that estimates it and presents the guess as a number.
 - **Comment the why, not the what.** Explain the failure a line prevents.
+- **Commit as you go.** Make small, self-contained commits at logical
+  checkpoints (each one compiling and passing tests) rather than accumulating
+  everything into one uncommitted diff.
 
 ## Verifying
 

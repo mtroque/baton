@@ -10,14 +10,16 @@ from a different model, or finish planning in one harness and want to execute
 in another.
 
 ```sh
-baton pack              # write / refresh .baton/handoff.md
-baton to codex          # pack, then launch codex seeded with the brief
+baton pack              # write / refresh .baton/handoff.md (--explain shows sources)
+baton to codex          # reuse a fresh brief or pack, then launch codex seeded with it
 baton to agy "focus on the nix wiring"
-baton show              # print the brief
+baton show              # print the brief (or `--archive 1` for an earlier one)
 baton edit              # open it in $EDITOR
 baton log               # earlier briefs for this repo
 baton watch             # context pressure for the active session
 baton install           # register /baton + PreCompact hooks in all three CLIs
+baton uninstall         # remove only the skills and hooks baton installed
+baton mcp               # run the MCP stdio server (baton_pack/show/log/watch)
 ```
 
 ## How a brief gets written
@@ -107,7 +109,15 @@ baton install
 `install` merges into `~/.claude/settings.json`, `~/.codex/hooks.json` and the
 three skills directories. It never overwrites a hook it did not write (a
 `.baton-bak` copy is made before the first edit), and re-running it is
-idempotent.
+idempotent. `baton uninstall` removes only baton's own entries and generated
+skills.
+
+## MCP server
+
+`baton mcp` runs a JSON-RPC 2.0 MCP stdio server over the same `baton-core`
+operations, exposing `baton_pack`, `baton_show`, `baton_log`, and `baton_watch`.
+An MCP-capable agent can pass its narrative directly to `baton_pack` without
+writing a temporary file or shelling out.
 
 ## Development
 
@@ -117,6 +127,5 @@ nix develop -c cargo clippy --all-targets -- -D warnings
 nix build .#baton
 ```
 
-`baton-core` holds all the extraction and serialization logic; the `baton`
-binary is a thin shell over it, so a `baton mcp` stdio server can expose the
-same operations without a second implementation.
+`baton-core` holds all extraction, serialization, and high-level operations
+(`ops` and `mcp`); the `baton` binary is a thin shell over it.
